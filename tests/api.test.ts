@@ -56,8 +56,26 @@ describe('Tomato Live API contract & concurrency', () => {
 
     const docsRes = await fetch(`${baseUrl}/v3/api-docs`);
     assert.equal(docsRes.status, 200);
-    const spec = (await docsRes.json()) as { openapi: string };
+    const spec = (await docsRes.json()) as {
+      openapi: string;
+      components: { securitySchemes: { bearerAuth: { scheme: string } } };
+      paths: Record<string, unknown>;
+    };
     assert.equal(spec.openapi, '3.0.3');
+    assert.equal(spec.components.securitySchemes.bearerAuth.scheme, 'bearer');
+    assert.ok('/api/orders' in spec.paths);
+    assert.ok('/api/payments/webhook' in spec.paths);
+
+    const uiRes = await fetch(`${baseUrl}/docs/`);
+    assert.equal(uiRes.status, 200);
+    const uiHtml = await uiRes.text();
+    assert.match(uiHtml, /swagger-ui/i);
+    assert.equal(uiRes.headers.get('x-frame-options'), null);
+
+    const initRes = await fetch(`${baseUrl}/docs/swagger-ui-init.js`);
+    assert.equal(initRes.status, 200);
+    const initJs = await initRes.text();
+    assert.match(initJs, /persistAuthorization/);
   });
 
   it('runs full order -> HMAC webhook -> status -> dispatch -> accept -> support -> SSE flow', async () => {

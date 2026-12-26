@@ -19,8 +19,12 @@ export function createRateLimiter(config: AppConfig, redis: RedisClientWrapper) 
       return;
     }
 
-    // Never throttle health checks or API docs.
-    if (req.path === '/actuator/health' || req.path === '/docs' || req.path === '/v3/api-docs') {
+    // Never throttle health checks or Swagger UI assets.
+    if (
+      req.path === '/actuator/health' ||
+      req.path.startsWith('/docs') ||
+      req.path === '/v3/api-docs'
+    ) {
       next();
       return;
     }

@@ -1,4 +1,5 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
+import swaggerUi from 'swagger-ui-express';
 import { createAuthRouter } from './modules/auth/auth.routes.js';
 import { AuthService } from './modules/auth/auth.service.js';
 import { DispatchService } from './modules/dispatch/dispatch.service.js';
@@ -11,7 +12,7 @@ import { RiderLocationService } from './modules/rider/rider.service.js';
 import { createSupportRouter } from './modules/support/support.routes.js';
 import { SupportService } from './modules/support/support.service.js';
 import { TrackingService } from './modules/tracking/tracking.service.js';
-import { openApiSpec, renderDocsHtml } from './openapi.js';
+import { openApiSpec } from './openapi.js';
 import type { AppConfig } from './shared/config.js';
 import { checkPostgresHealth, createPostgresPool, type PgPool } from './shared/db.js';
 import { ApiError, buildErrorResponse } from './shared/errors.js';
@@ -76,11 +77,13 @@ export function createApp(config: AppConfig, injectedPool?: PgPool | null): AppC
   );
   const supportService = new SupportService(store, config, redis, pool);
 
-  // Security headers
-  app.use((_req, res, next) => {
+  // Security headers (keep /docs frameable inside preview iframes)
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    if (!req.path.startsWith('/docs')) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
     next();
   });
 
@@ -144,17 +147,28 @@ export function createApp(config: AppConfig, injectedPool?: PgPool | null): AppC
   // Bounded JSON parsing for all other endpoints.
   app.use(express.json({ limit: '512kb' }));
 
-  // Public entry & docs
+  // Public entry & interactive Swagger UI (served locally from node_modules, zero CDN)
   app.get('/', (_req, res) => {
     res.redirect(302, '/docs');
-  });
-  app.get('/docs', (_req, res) => {
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.send(renderDocsHtml());
   });
   app.get('/v3/api-docs', (_req, res) => {
     res.json(openApiSpec);
   });
+  app.use(
+    '/docs',
+    swaggerUi.serve,
+    swaggerUi.setup(openApiSpec, {
+      customSiteTitle: 'Tomato Live API — Swagger UI',
+      swaggerOptions: {
+        persistAuthorization: true,
+        tryItOutEnabled: true,
+        displayRequestDuration: true,
+        docExpansion: 'list',
+        filter: true,
+        url: '/v3/api-docs',
+      },
+    })
+  );
 
   // Actuator-compatible operational endpoints reporting REAL db + redis status
   const startedAt = new Date().toISOString();

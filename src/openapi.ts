@@ -3,140 +3,570 @@ export const openApiSpec = {
   info: {
     title: 'Tomato Live API',
     version: '1.0.0',
-    description:
-      'Lightweight Node.js TypeScript backend for food-delivery dispatch and live SSE tracking. Zero external database/Redis boot blockers (in-memory atomic store).',
+    description: [
+      'Food-delivery dispatch, HMAC payment webhooks, grounded AI support, and SSE live tracking backend.',
+      '',
+      '**Quick interactive flow:**',
+      '1. `POST /api/eval/actors` → create a customer, restaurant, and rider with JWT tokens.',
+      '2. Click **Authorize** (top right) and paste the **customer** `token` (without `Bearer `).',
+      '3. `POST /api/orders` with header `Idempotency-Key` and the restaurant ID.',
+      '4. `POST /api/payments/webhook` with `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw-body>")>`.',
+      '5. Authorize as **restaurant** → `POST /api/orders/{id}/status` (`ACCEPTED` → `READY`).',
+      '6. Authorize as **rider** → `GET /api/riders/{id}/offers` → `POST /api/riders/{id}/offers/{offerId}/accept`.',
+      '7. Authorize as **customer** → `GET /api/orders/{id}/track` (SSE) or `POST /api/support/ask`.',
+    ].join('\n'),
   },
   servers: [{ url: '/', description: 'Current Server' }],
+  tags: [
+    { name: 'Health & Info', description: 'Readiness, runtime metadata, and operational counters' },
+    { name: 'Authentication', description: 'Register, login, and inspect current JWT actor' },
+    { name: 'Evaluation Hook', description: 'Test actor seeding (gated by EVAL_ENABLED)' },
+    { name: 'Orders', description: 'Idempotent order creation, state machine transitions, and lookup' },
+    { name: 'Live Tracking', description: 'Server-Sent Events (SSE) real-time status & ETA stream' },
+    { name: 'Payments', description: 'HMAC-SHA256 signed payment webhooks with replay protection' },
+    { name: 'Riders', description: 'High-frequency rider GPS location pings' },
+    { name: 'Rider Offers', description: 'Pending offers and atomic offer acceptance' },
+    { name: 'AI Support', description: 'Grounded order Q&A via tool calls and deterministic fallback' },
+    { name: 'Operations (ADMIN)', description: 'Delay classifications and live metrics summary' },
+  ],
   components: {
     securitySchemes: {
       bearerAuth: {
         type: 'http',
         scheme: 'bearer',
         bearerFormat: 'JWT',
+        description: 'Paste JWT token from /api/auth/login or /api/eval/actors (without the "Bearer " prefix).',
+      },
+    },
+    schemas: {
+      ErrorResponse: {
+        type: 'object',
+        properties: {
+          timestamp: { type: 'string', format: 'date-time' },
+          status: { type: 'integer', example: 400 },
+          error: { type: 'string', example: 'BAD_REQUEST' },
+          code: { type: 'string', example: 'VALIDATION_ERROR' },
+          message: { type: 'string' },
+          path: { type: 'string' },
+        },
+      },
+      AuthResponse: {
+        type: 'object',
+        properties: {
+          token: { type: 'string' },
+          tokenType: { type: 'string', example: 'Bearer' },
+          expiresInSeconds: { type: 'integer', example: 86400 },
+          userId: { type: 'string', format: 'uuid' },
+          actorId: { type: 'string', format: 'uuid' },
+          email: { type: 'string', format: 'email' },
+          role: { type: 'string', enum: ['CUSTOMER', 'RESTAURANT', 'RIDER', 'ADMIN'] },
+        },
+      },
+      OrderItemInput: {
+        type: 'object',
+        required: ['item_name', 'quantity', 'unit_price'],
+        properties: {
+          item_name: { type: 'string', example: 'Margherita Pizza' },
+          quantity: { type: 'integer', minimum: 1, maximum: 100, example: 2 },
+          unit_price: { type: 'number', minimum: 0, example: 250 },
+        },
+      },
+      OrderResponse: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', format: 'uuid' },
+          customer_id: { type: 'string', format: 'uuid' },
+          restaurant_id: { type: 'string', format: 'uuid' },
+          assigned_rider_id: { type: 'string', format: 'uuid', nullable: true },
+          status: {
+            type: 'string',
+            enum: ['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'],
+          },
+          payment_status: { type: 'string', enum: ['PENDING', 'SUCCEEDED', 'FAILED'] },
+          total: { type: 'number', example: 500 },
+          total_amount: { type: 'number', example: 500 },
+          currency: { type: 'string', example: 'INR' },
+          delivery_lat: { type: 'number', example: 12.98 },
+          delivery_lng: { type: 'number', example: 77.6 },
+          delivery_address: { type: 'string', nullable: true },
+          notes: { type: 'string', nullable: true },
+          items: { type: 'array', items: { type: 'object' } },
+          placed_at: { type: 'string', format: 'date-time' },
+          accepted_at: { type: 'string', format: 'date-time', nullable: true },
+          ready_at: { type: 'string', format: 'date-time', nullable: true },
+          picked_up_at: { type: 'string', format: 'date-time', nullable: true },
+          delivered_at: { type: 'string', format: 'date-time', nullable: true },
+          cancelled_at: { type: 'string', format: 'date-time', nullable: true },
+          estimated_ready_at: { type: 'string', format: 'date-time' },
+          updated_at: { type: 'string', format: 'date-time' },
+        },
+      },
+      RiderOffersResponse: {
+        type: 'object',
+        properties: {
+          offers: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                offer_id: { type: 'string', format: 'uuid' },
+                order_id: { type: 'string', format: 'uuid' },
+              },
+            },
+          },
+        },
+      },
+      SupportAskResponse: {
+        type: 'object',
+        properties: {
+          order_id: { type: 'string', format: 'uuid' },
+          answer: { type: 'string' },
+          delay_reason: {
+            type: 'string',
+            enum: [
+              'RESTAURANT_PREPARATION_DELAY',
+              'RIDER_UNAVAILABLE',
+              'HIGH_DEMAND',
+              'PAYMENT_DELAY',
+              'LOCATION_DELAY',
+              'UNKNOWN',
+            ],
+          },
+          grounded_via: { type: 'string', enum: ['GEMINI_TOOL_CALLING', 'DETERMINISTIC_FALLBACK'] },
+          tools_used: { type: 'array', items: { type: 'string' } },
+          facts: { type: 'object' },
+        },
       },
     },
   },
   security: [{ bearerAuth: [] }],
   paths: {
     '/actuator/health': {
-      get: { summary: 'Health & readiness check', security: [], responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Health & Info'],
+        summary: 'Health & readiness check (db, redis, dispatch, tracking)',
+        security: [],
+        responses: {
+          '200': { description: 'Service UP or DEGRADED (Redis down)' },
+          '503': { description: 'Service DOWN (PostgreSQL unavailable)' },
+        },
+      },
     },
     '/actuator/info': {
-      get: { summary: 'Service metadata', security: [], responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Health & Info'],
+        summary: 'Service runtime metadata',
+        security: [],
+        responses: { '200': { description: 'Runtime info' } },
+      },
     },
     '/actuator/metrics': {
-      get: { summary: 'Operational counters', security: [], responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Health & Info'],
+        summary: 'Operational counters and memory usage',
+        security: [],
+        responses: { '200': { description: 'Metrics snapshot' } },
+      },
     },
     '/api/auth/register': {
-      post: { summary: 'Register customer, restaurant, or rider', security: [], responses: { '201': { description: 'Created' } } },
+      post: {
+        tags: ['Authentication'],
+        summary: 'Register a customer, restaurant, or rider account',
+        security: [],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['email', 'password', 'fullName', 'role'],
+                properties: {
+                  email: { type: 'string', format: 'email' },
+                  password: { type: 'string', minLength: 8 },
+                  fullName: { type: 'string' },
+                  role: { type: 'string', enum: ['CUSTOMER', 'RESTAURANT', 'RIDER'] },
+                  latitude: { type: 'number', minimum: -90, maximum: 90 },
+                  longitude: { type: 'number', minimum: -180, maximum: 180 },
+                  address: { type: 'string' },
+                  riderCapacity: { type: 'integer', minimum: 1, maximum: 10 },
+                },
+              },
+              example: {
+                email: 'customer1@example.com',
+                password: 'password123',
+                fullName: 'Ada Customer',
+                role: 'CUSTOMER',
+                latitude: 12.9716,
+                longitude: 77.5946,
+              },
+            },
+          },
+        },
+        responses: {
+          '201': { description: 'Account created', content: { 'application/json': { schema: { $ref: '#/components/schemas/AuthResponse' } } } },
+          '400': { description: 'Validation error', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+          '409': { description: 'Email already exists', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        },
+      },
     },
     '/api/auth/login': {
-      post: { summary: 'Login and obtain JWT token', security: [], responses: { '200': { description: 'OK' } } },
+      post: {
+        tags: ['Authentication'],
+        summary: 'Authenticate and obtain a JWT access token',
+        security: [],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['email', 'password'],
+                properties: {
+                  email: { type: 'string', format: 'email' },
+                  password: { type: 'string' },
+                },
+              },
+              example: {
+                email: 'customer1@example.com',
+                password: 'password123',
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Authenticated', content: { 'application/json': { schema: { $ref: '#/components/schemas/AuthResponse' } } } },
+          '401': { description: 'Invalid credentials', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        },
+      },
     },
     '/api/auth/me': {
-      get: { summary: 'Inspect authenticated actor', responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Authentication'],
+        summary: 'Inspect the authenticated actor identity and role',
+        responses: {
+          '200': { description: 'Current actor' },
+          '401': { description: 'Unauthorized', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },
+        },
+      },
     },
     '/api/eval/actors': {
-      post: { summary: 'Generate test actors (gated by EVAL_ENABLED)', security: [], responses: { '200': { description: 'OK' }, '404': { description: 'Disabled' } } },
+      post: {
+        tags: ['Evaluation Hook'],
+        summary: 'Create test riders, restaurants, and customers with JWT tokens (EVAL_ENABLED=true)',
+        security: [],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['riders', 'restaurants', 'customers', 'near'],
+                properties: {
+                  riders: { type: 'integer', minimum: 0, maximum: 500 },
+                  restaurants: { type: 'integer', minimum: 0, maximum: 100 },
+                  customers: { type: 'integer', minimum: 0, maximum: 500 },
+                  near: {
+                    type: 'object',
+                    required: ['lat', 'lng'],
+                    properties: {
+                      lat: { type: 'number', minimum: -90, maximum: 90 },
+                      lng: { type: 'number', minimum: -180, maximum: 180 },
+                    },
+                  },
+                  rider_capacity: { type: 'integer', minimum: 1, maximum: 10, default: 2 },
+                  seed_key: { type: 'string' },
+                  force: { type: 'boolean' },
+                },
+              },
+              example: {
+                riders: 2,
+                restaurants: 1,
+                customers: 1,
+                near: { lat: 12.9716, lng: 77.5946 },
+                rider_capacity: 2,
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Actors created with valid Bearer JWT tokens' },
+          '404': { description: 'Endpoint disabled (EVAL_ENABLED=false)' },
+        },
+      },
     },
     '/api/orders': {
-      get: { summary: 'List orders for authenticated actor', responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Orders'],
+        summary: 'List orders belonging to the authenticated actor',
+        responses: {
+          '200': { description: 'Order list', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/OrderResponse' } } } } },
+          '401': { description: 'Unauthorized' },
+        },
+      },
       post: {
-        summary: 'Create an order idempotently (requires Idempotency-Key)',
-        parameters: [{ name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string' } }],
-        responses: { '201': { description: 'Created' }, '200': { description: 'Replayed' } },
+        tags: ['Orders'],
+        summary: 'Create an order idempotently using Idempotency-Key header',
+        parameters: [
+          {
+            name: 'Idempotency-Key',
+            in: 'header',
+            required: true,
+            schema: { type: 'string', example: 'order-demo-001' },
+            description: 'Unique key per customer order attempt. Same key + same body replays 200; different body returns 409.',
+          },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['restaurant_id', 'items', 'delivery_lat', 'delivery_lng'],
+                properties: {
+                  restaurant_id: { type: 'string', format: 'uuid' },
+                  items: { type: 'array', items: { $ref: '#/components/schemas/OrderItemInput' } },
+                  delivery_lat: { type: 'number', minimum: -90, maximum: 90 },
+                  delivery_lng: { type: 'number', minimum: -180, maximum: 180 },
+                  delivery_address: { type: 'string' },
+                  notes: { type: 'string' },
+                  currency: { type: 'string', example: 'INR' },
+                },
+              },
+              example: {
+                restaurant_id: '00000000-0000-0000-0000-000000000001',
+                items: [{ item_name: 'Margherita Pizza', quantity: 2, unit_price: 250 }],
+                delivery_lat: 12.98,
+                delivery_lng: 77.6,
+                delivery_address: '100 MG Road',
+                currency: 'INR',
+              },
+            },
+          },
+        },
+        responses: {
+          '201': { description: 'Created', content: { 'application/json': { schema: { $ref: '#/components/schemas/OrderResponse' } } } },
+          '200': { description: 'Idempotent replay', content: { 'application/json': { schema: { $ref: '#/components/schemas/OrderResponse' } } } },
+          '400': { description: 'Missing Idempotency-Key or invalid payload' },
+          '409': { description: 'Idempotency-Key reused with different payload' },
+        },
       },
     },
     '/api/orders/{id}': {
-      get: { summary: 'Get order by ID', responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Orders'],
+        summary: 'Fetch a single order (ownership verified)',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        responses: {
+          '200': { description: 'Order details', content: { 'application/json': { schema: { $ref: '#/components/schemas/OrderResponse' } } } },
+          '403': { description: 'Forbidden' },
+          '404': { description: 'Order not found' },
+        },
+      },
     },
     '/api/orders/{id}/status': {
-      post: { summary: 'Transition order status', responses: { '200': { description: 'OK' } } },
+      post: {
+        tags: ['Orders'],
+        summary: 'Transition order status according to the state machine',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['status'],
+                properties: {
+                  status: {
+                    type: 'string',
+                    enum: ['ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED'],
+                  },
+                  reason: { type: 'string' },
+                },
+              },
+              example: { status: 'ACCEPTED' },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Status updated', content: { 'application/json': { schema: { $ref: '#/components/schemas/OrderResponse' } } } },
+          '403': { description: 'Role or ownership not permitted' },
+          '409': { description: 'Illegal transition or payment required before ACCEPTED' },
+        },
+      },
     },
     '/api/orders/{id}/track': {
-      get: { summary: 'SSE live tracking stream', responses: { '200': { description: 'text/event-stream' } } },
+      get: {
+        tags: ['Live Tracking'],
+        summary: 'Subscribe to live SSE updates for an order (customer owner or admin)',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        responses: {
+          '200': {
+            description: 'text/event-stream emitting SNAPSHOT, PAYMENT_SUCCEEDED, ORDER_*, RIDER_ASSIGNED, RIDER_LOCATION',
+            content: { 'text/event-stream': { schema: { type: 'string' } } },
+          },
+          '403': { description: 'Forbidden' },
+          '503': { description: 'Max SSE stream capacity reached' },
+        },
+      },
     },
     '/api/payments/webhook': {
       post: {
-        summary: 'Process HMAC-SHA256 signed payment webhook',
+        tags: ['Payments'],
+        summary: 'Process HMAC-SHA256 signed payment webhook using exact raw body',
         security: [],
-        parameters: [{ name: 'X-Signature', in: 'header', required: true, schema: { type: 'string' } }],
-        responses: { '200': { description: 'OK' }, '401': { description: 'Invalid signature' } },
+        parameters: [
+          {
+            name: 'X-Signature',
+            in: 'header',
+            required: true,
+            schema: { type: 'string', example: 't=1735200000,v1=<hex-hmac-sha256>' },
+            description: 'Format: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw-body>")>',
+          },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['id', 'type', 'data'],
+                properties: {
+                  id: { type: 'string', example: 'evt_demo_001' },
+                  type: { type: 'string', enum: ['payment.succeeded', 'payment.failed'], example: 'payment.succeeded' },
+                  data: {
+                    type: 'object',
+                    required: ['order_id', 'amount'],
+                    properties: {
+                      order_id: { type: 'string', format: 'uuid' },
+                      amount: { type: 'number', example: 500 },
+                    },
+                  },
+                },
+              },
+              example: {
+                id: 'evt_demo_001',
+                type: 'payment.succeeded',
+                data: {
+                  order_id: '00000000-0000-0000-0000-000000000001',
+                  amount: 500,
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Processed or duplicate ignored (IGNORED_DUPLICATE)' },
+          '400': { description: 'Malformed JSON or payment amount mismatch' },
+          '401': { description: 'Invalid, missing, or expired X-Signature' },
+        },
       },
     },
     '/api/riders/{id}/location': {
-      post: { summary: 'Update rider GPS coordinates', responses: { '200': { description: 'OK' } } },
+      post: {
+        tags: ['Riders'],
+        summary: 'Update rider GPS coordinates (silent >60s goes offline)',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['lat', 'lng'],
+                properties: {
+                  lat: { type: 'number', minimum: -90, maximum: 90, example: 12.975 },
+                  lng: { type: 'number', minimum: -180, maximum: 180, example: 77.596 },
+                },
+              },
+              example: { lat: 12.975, lng: 77.596 },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Location updated' },
+          '400': { description: 'Invalid coordinates' },
+          '403': { description: 'Forbidden' },
+        },
+      },
     },
     '/api/riders/{id}/offers': {
-      get: { summary: 'List active pending offers for a rider', responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Rider Offers'],
+        summary: 'List active pending, non-expired offers for a rider',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        responses: {
+          '200': { description: 'Pending offers', content: { 'application/json': { schema: { $ref: '#/components/schemas/RiderOffersResponse' } } } },
+          '403': { description: 'Forbidden' },
+        },
+      },
     },
     '/api/riders/{id}/offers/{offerId}/accept': {
-      post: { summary: 'Atomically accept a pending offer', responses: { '200': { description: 'OK' } } },
+      post: {
+        tags: ['Rider Offers'],
+        summary: 'Atomically accept a pending offer and assign the order',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          { name: 'offerId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': { description: 'Offer accepted and order assigned' },
+          '403': { description: 'Forbidden' },
+          '409': { description: 'Offer expired, already accepted, order assigned, or rider capacity exceeded' },
+        },
+      },
     },
     '/api/support/ask': {
-      post: { summary: 'Ask grounded order support question', responses: { '200': { description: 'OK' } } },
+      post: {
+        tags: ['AI Support'],
+        summary: 'Ask a grounded question about your order (tool calls + deterministic fallback)',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['order_id', 'question'],
+                properties: {
+                  order_id: { type: 'string', format: 'uuid' },
+                  question: { type: 'string', minLength: 1, maxLength: 500 },
+                },
+              },
+              example: {
+                order_id: '00000000-0000-0000-0000-000000000001',
+                question: 'Where is my order and why is it late?',
+              },
+            },
+          },
+        },
+        responses: {
+          '200': { description: 'Grounded answer', content: { 'application/json': { schema: { $ref: '#/components/schemas/SupportAskResponse' } } } },
+          '403': { description: 'Forbidden' },
+          '404': { description: 'Order not found' },
+        },
+      },
     },
     '/api/admin/delays': {
-      get: { summary: 'List classified delay records (ADMIN)', responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Operations (ADMIN)'],
+        summary: 'List classified delay records (ADMIN only)',
+        parameters: [
+          { name: 'order_id', in: 'query', required: false, schema: { type: 'string', format: 'uuid' } },
+        ],
+        responses: {
+          '200': { description: 'Delay records' },
+          '403': { description: 'Admin role required' },
+        },
+      },
     },
     '/api/admin/metrics/summary': {
-      get: { summary: 'Operational summary metrics (ADMIN)', responses: { '200': { description: 'OK' } } },
+      get: {
+        tags: ['Operations (ADMIN)'],
+        summary: 'Live operational metrics summary (ADMIN only)',
+        responses: {
+          '200': { description: 'Metrics summary' },
+          '403': { description: 'Admin role required' },
+        },
+      },
     },
   },
 };
-
-export function renderDocsHtml(): string {
-  const rows = Object.entries(openApiSpec.paths)
-    .flatMap(([path, methods]) =>
-      Object.entries(methods).map(([method, op]) => {
-        const badgeColor =
-          method === 'get' ? '#0f766e' : method === 'post' ? '#1d4ed8' : '#475569';
-        return `<tr>
-          <td><span style="display:inline-block;padding:2px 8px;border-radius:4px;background:${badgeColor};color:#fff;font-size:12px;font-weight:700;text-transform:uppercase">${method}</span></td>
-          <td><code>${path}</code></td>
-          <td>${op.summary}</td>
-        </tr>`;
-      })
-    )
-    .join('\n');
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Tomato Live API</title>
-  <style>
-    body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:0 auto;padding:32px 20px;background:#f8fafc;color:#0f172a;line-height:1.5}
-    h1{margin:0 0 6px;font-size:28px}
-    .sub{color:#475569;margin:0 0 24px}
-    .bar{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px}
-    .bar a{padding:8px 14px;background:#0f172a;color:#fff;text-decoration:none;border-radius:6px;font-size:14px}
-    .bar a.alt{background:#e2e8f0;color:#0f172a}
-    table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden}
-    th,td{text-align:left;padding:10px 14px;border-bottom:1px solid #e2e8f0;font-size:14px}
-    th{background:#f1f5f9;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:#475569}
-    code{background:#f1f5f9;padding:2px 6px;border-radius:4px;font-size:13px}
-    pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:8px;overflow:auto;font-size:13px}
-  </style>
-</head>
-<body>
-  <h1>Tomato Live API</h1>
-  <p class="sub">Lightweight Node.js TypeScript backend for food-delivery dispatch, HMAC webhooks, and SSE live tracking.</p>
-  <div class="bar">
-    <a href="/v3/api-docs">OpenAPI JSON</a>
-    <a class="alt" href="/actuator/health">Health</a>
-    <a class="alt" href="/actuator/metrics">Metrics</a>
-    <a class="alt" href="/actuator/info">Info</a>
-  </div>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th><th>Description</th></tr></thead>
-    <tbody>${rows}</tbody>
-  </table>
-  <h2 style="margin-top:28px;font-size:18px">Quick Test Flow</h2>
-  <pre>POST /api/eval/actors -> POST /api/orders (Idempotency-Key) -> POST /api/payments/webhook (X-Signature)
--> POST /api/orders/{id}/status (ACCEPTED -> READY) -> GET /api/riders/{id}/offers
--> POST /api/riders/{id}/offers/{offerId}/accept -> GET /api/orders/{id}/track (SSE)</pre>
-</body>
-</html>`;
-}
