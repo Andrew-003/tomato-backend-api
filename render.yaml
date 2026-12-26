@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    plan: free
+    healthCheckPath: /actuator/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: PG_POOL_MAX
+        value: "5"
+      - key: PG_STATEMENT_TIMEOUT_MS
+        value: "5000"
+      - key: EVAL_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_ENABLED
+        value: "false"
+      - key: TRACKING_MAX_EMITTERS
+        value: "200"
+      - key: GEMINI_API_KEY
+        sync: false
