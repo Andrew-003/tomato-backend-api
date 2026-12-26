@@ -497,4 +497,40 @@ describe('Security, RBAC, tracking, resilience & load verification', () => {
       await stopServer(ctx, server);
     }
   });
+
+  it('supports decimal-string webhook amount, SSE ?token= auth, and passes verify_deployed.py', async () => {
+    const { ctx, server, baseUrl } = await startServer();
+    try {
+      const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        const proc = spawn(
+          'python3',
+          [
+            'verify_deployed.py',
+            '--url',
+            baseUrl,
+            '--webhook-secret',
+            'verify-webhook-secret',
+          ],
+          { cwd: process.cwd() }
+        );
+        let stdout = '';
+        let stderr = '';
+        proc.stdout.on('data', (d) => (stdout += d.toString()));
+        proc.stderr.on('data', (d) => (stderr += d.toString()));
+        proc.on('close', (code) => resolve({ code: code ?? 1, stdout, stderr }));
+      });
+      console.info(result.stdout.trim());
+      if (result.code !== 0) {
+        console.error(result.stderr);
+      }
+      assert.equal(result.code, 0, `verify_deployed.py failed: ${result.stderr}`);
+      assert.match(result.stdout, /ALL CHECKS PASSED/);
+
+      const metrics = await ctx.supportService.getMetricsSummary();
+      assert.equal(typeof metrics.surge_multiplier, 'number');
+      assert.ok(metrics.surge_multiplier >= 1.0 && metrics.surge_multiplier <= 2.5);
+    } finally {
+      await stopServer(ctx, server);
+    }
+  });
 });

@@ -102,6 +102,30 @@ export class RiderLocationService {
     await this.redis.recordRiderLocation(riderId, lat, lng, nowMs);
   }
 
+  public async registerLocationsBatchSafe(
+    entries: Array<{ riderId: string; lat: number; lng: number }>,
+    nowMs: number
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    const recordedAt = new Date(nowMs).toISOString();
+    for (const e of entries) {
+      const rider = this.store.riders.get(e.riderId);
+      if (rider) {
+        rider.lastKnownLat = e.lat;
+        rider.lastKnownLng = e.lng;
+        rider.lastSeenAt = recordedAt;
+      }
+      this.store.riderLocations.set(e.riderId, {
+        riderId: e.riderId,
+        lat: e.lat,
+        lng: e.lng,
+        recordedAt,
+        recordedAtMs: nowMs,
+      });
+    }
+    await this.redis.recordRiderLocationsBatch(entries, nowMs);
+  }
+
   public async isOnline(riderId: string, nowMs: number): Promise<boolean> {
     const cutoff = nowMs - this.config.dispatch.riderStaleSeconds * 1000;
     const redisResult = await this.redis.isOnline(riderId, cutoff);

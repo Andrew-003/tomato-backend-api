@@ -13,7 +13,10 @@ const webhookPayloadSchema = z.object({
   type: z.string().trim().min(1),
   data: z.object({
     order_id: z.string().refine(isUuid, 'order_id must be a valid UUID'),
-    amount: z.number().finite().nonnegative(),
+    amount: z
+      .union([z.number(), z.string().regex(/^\d+(\.\d{1,2})?$/)])
+      .transform((v) => Number(v))
+      .refine((v) => Number.isFinite(v) && v >= 0, 'amount must be a non-negative number'),
   }),
 });
 

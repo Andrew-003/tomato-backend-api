@@ -286,15 +286,13 @@ export class AuthService {
       if (cachedJson) {
         const cached = JSON.parse(cachedJson) as EvalActorsResponse;
         const nowMs = Date.now();
-        await Promise.all(
-          cached.riders.map((r) =>
-            this.riderLocationService.registerLocationSafe(
-              r.id,
-              req.near.lat + randomOffset(0.012),
-              req.near.lng + randomOffset(0.012),
-              nowMs
-            )
-          )
+        await this.riderLocationService.registerLocationsBatchSafe(
+          cached.riders.map((r) => ({
+            riderId: r.id,
+            lat: req.near.lat + randomOffset(0.012),
+            lng: req.near.lng + randomOffset(0.012),
+          })),
+          nowMs
         );
         return cached;
       }
@@ -347,40 +345,71 @@ export class AuthService {
 
     if (this.pool) {
       await withTx(this.pool, async (client) => {
-        for (const r of riderRecords) {
+        const allUsers: Array<{
+          userId: string;
+          actorId: string;
+          email: string;
+          role: UserRole;
+          name: string;
+        }> = [
+          ...riderRecords.map((r) => ({ userId: r.userId, actorId: r.id, email: r.email, role: UserRole.RIDER, name: r.name })),
+          ...restRecords.map((r) => ({ userId: r.userId, actorId: r.id, email: r.email, role: UserRole.RESTAURANT, name: r.name })),
+          ...custRecords.map((c) => ({ userId: c.userId, actorId: c.id, email: c.email, role: UserRole.CUSTOMER, name: c.name })),
+        ];
+
+        if (allUsers.length > 0) {
+          const vals: string[] = [];
+          const params: unknown[] = [];
+          allUsers.forEach((u, i) => {
+            const b = i * 7;
+            vals.push(`($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6},$${b + 7})`);
+            params.push(u.userId, u.actorId, u.email, sharedHash, u.role, u.name, nowIso);
+          });
           await client.query(
-            `INSERT INTO users (id, actor_id, email, password_hash, role, full_name, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [r.userId, r.id, r.email, sharedHash, UserRole.RIDER, r.name, nowIso]
-          );
-          await client.query(
-            `INSERT INTO riders (id, user_id, full_name, max_capacity, available, last_known_lat, last_known_lng, last_seen_at, created_at)
-             VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8)`,
-            [r.id, r.userId, r.name, riderCapacity, r.lat, r.lng, nowIso, nowIso]
+            `INSERT INTO users (id, actor_id, email, password_hash, role, full_name, created_at) VALUES ${vals.join(',')}`,
+            params
           );
         }
-        for (const r of restRecords) {
+
+        if (riderRecords.length > 0) {
+          const vals: string[] = [];
+          const params: unknown[] = [];
+          riderRecords.forEach((r, i) => {
+            const b = i * 7;
+            vals.push(`($${b + 1},$${b + 2},$${b + 3},$${b + 4},TRUE,$${b + 5},$${b + 6},$${b + 7},$${b + 7})`);
+            params.push(r.id, r.userId, r.name, riderCapacity, r.lat, r.lng, nowIso);
+          });
           await client.query(
-            `INSERT INTO users (id, actor_id, email, password_hash, role, full_name, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [r.userId, r.id, r.email, sharedHash, UserRole.RESTAURANT, r.name, nowIso]
-          );
-          await client.query(
-            `INSERT INTO restaurants (id, user_id, name, address, latitude, longitude, avg_prep_mins, created_at)
-             VALUES ($1, $2, $3, 'Eval Street', $4, $5, 15, $6)`,
-            [r.id, r.userId, r.name, r.lat, r.lng, nowIso]
+            `INSERT INTO riders (id, user_id, full_name, max_capacity, available, last_known_lat, last_known_lng, last_seen_at, created_at) VALUES ${vals.join(',')}`,
+            params
           );
         }
-        for (const c of custRecords) {
+
+        if (restRecords.length > 0) {
+          const vals: string[] = [];
+          const params: unknown[] = [];
+          restRecords.forEach((r, i) => {
+            const b = i * 6;
+            vals.push(`($${b + 1},$${b + 2},$${b + 3},'Eval Street',$${b + 4},$${b + 5},15,$${b + 6})`);
+            params.push(r.id, r.userId, r.name, r.lat, r.lng, nowIso);
+          });
           await client.query(
-            `INSERT INTO users (id, actor_id, email, password_hash, role, full_name, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [c.userId, c.id, c.email, sharedHash, UserRole.CUSTOMER, c.name, nowIso]
+            `INSERT INTO restaurants (id, user_id, name, address, latitude, longitude, avg_prep_mins, created_at) VALUES ${vals.join(',')}`,
+            params
           );
+        }
+
+        if (custRecords.length > 0) {
+          const vals: string[] = [];
+          const params: unknown[] = [];
+          custRecords.forEach((c, i) => {
+            const b = i * 6;
+            vals.push(`($${b + 1},$${b + 2},$${b + 3},$${b + 4},$${b + 5},$${b + 6})`);
+            params.push(c.id, c.userId, c.name, c.lat, c.lng, nowIso);
+          });
           await client.query(
-            `INSERT INTO customers (id, user_id, full_name, latitude, longitude, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)`,
-            [c.id, c.userId, c.name, c.lat, c.lng, nowIso]
+            `INSERT INTO customers (id, user_id, full_name, latitude, longitude, created_at) VALUES ${vals.join(',')}`,
+            params
           );
         }
       });
@@ -452,8 +481,12 @@ export class AuthService {
       }
     }
 
+    await this.riderLocationService.registerLocationsBatchSafe(
+      riderRecords.map((r) => ({ riderId: r.id, lat: r.lat, lng: r.lng })),
+      nowMs
+    );
+
     for (const r of riderRecords) {
-      await this.riderLocationService.registerLocationSafe(r.id, r.lat, r.lng, nowMs);
       riders.push({
         id: r.id,
         token: this.jwtService.generateToken({

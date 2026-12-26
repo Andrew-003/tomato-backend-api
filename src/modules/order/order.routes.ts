@@ -72,13 +72,25 @@ export function createOrderRouter(
     }
   });
 
-  router.get('/api/orders/:id/track', auth, async (req: AuthedRequest, res, next) => {
+  router.get('/api/orders/:id/track', async (req: AuthedRequest, res, next) => {
     try {
+      let user = req.user;
+      if (!user) {
+        const authHeader = req.headers.authorization;
+        let token = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+        if (!token && typeof req.query.token === 'string') {
+          token = req.query.token.trim();
+        }
+        if (!token) {
+          throw new ApiError('UNAUTHORIZED', 'Missing Bearer token');
+        }
+        user = jwtService.verifyToken(token);
+      }
       const id = String(req.params.id);
       if (!isUuid(id)) {
         throw new ApiError('VALIDATION_ERROR', 'Order id must be a valid UUID');
       }
-      await trackingService.subscribe(id, req.user!, res);
+      await trackingService.subscribe(id, user, res);
     } catch (err) {
       next(err);
     }

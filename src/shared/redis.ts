@@ -145,6 +145,30 @@ export class RedisClientWrapper {
     }
   }
 
+  // Single pipeline for bulk rider seeding (e.g. /api/eval/actors) — 1 round-trip on Upstash.
+  public async recordRiderLocationsBatch(
+    entries: Array<{ riderId: string; lat: number; lng: number }>,
+    nowMs: number
+  ): Promise<boolean> {
+    if (!this.client || !this.available || entries.length === 0) return false;
+    try {
+      const pipeline = this.client.pipeline();
+      const geoArgs: Array<string | number> = [];
+      const seenArgs: Array<string | number> = [];
+      for (const e of entries) {
+        geoArgs.push(e.lng, e.lat, e.riderId);
+        seenArgs.push(nowMs, e.riderId);
+      }
+      pipeline.geoadd(this.geoKey, ...geoArgs);
+      pipeline.zadd(this.seenKey, ...seenArgs);
+      await pipeline.exec();
+      return true;
+    } catch (err) {
+      this.markDegraded(err);
+      return false;
+    }
+  }
+
   // Two commands total: GEOSEARCH + batched ZMSCORE.
   public async findNearbyRiders(
     lat: number,

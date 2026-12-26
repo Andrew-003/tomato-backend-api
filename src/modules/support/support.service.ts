@@ -337,16 +337,23 @@ export class SupportService {
 
       for (const r of statusRes.rows) ordersByStatus[r.status] = Number(r.count);
       const jobMap = new Map(jobRes.rows.map((r) => [r.status, Number(r.count)]));
+      const onlineRiders = Number(onlineRes.rows[0]?.count ?? 0);
+      const pendingDispatchJobs = jobMap.get(DispatchJobStatus.PENDING) ?? 0;
+      const surgeMultiplier = computeSurgeMultiplier(
+        ordersByStatus[OrderStatus.READY] + pendingDispatchJobs,
+        onlineRiders
+      );
 
       return {
         generated_at: new Date(nowMs).toISOString(),
         orders_by_status: ordersByStatus,
         active_assignments: Number(activeAssignRes.rows[0]?.count ?? 0),
         pending_offers: Number(pendingOffersRes.rows[0]?.count ?? 0),
-        pending_dispatch_jobs: jobMap.get(DispatchJobStatus.PENDING) ?? 0,
+        pending_dispatch_jobs: pendingDispatchJobs,
         offered_dispatch_jobs: jobMap.get(DispatchJobStatus.OFFERED) ?? 0,
         redis_dispatch_queue_size: redisQueueSize ?? this.store.dispatchQueue.length,
-        online_riders: Number(onlineRes.rows[0]?.count ?? 0),
+        online_riders: onlineRiders,
+        surge_multiplier: surgeMultiplier,
       };
     }
 
@@ -361,6 +368,8 @@ export class SupportService {
       if (j.status === DispatchJobStatus.PENDING) pendingDispatchJobs++;
       if (j.status === DispatchJobStatus.OFFERED) offeredDispatchJobs++;
     }
+    const onlineRiders =
+      redisOnline ?? this.store.countOnlineRiders(nowMs, this.config.dispatch.riderStaleSeconds);
 
     return {
       generated_at: new Date(nowMs).toISOString(),
@@ -370,7 +379,11 @@ export class SupportService {
       pending_dispatch_jobs: pendingDispatchJobs,
       offered_dispatch_jobs: offeredDispatchJobs,
       redis_dispatch_queue_size: redisQueueSize ?? this.store.dispatchQueue.length,
-      online_riders: redisOnline ?? this.store.countOnlineRiders(nowMs, this.config.dispatch.riderStaleSeconds),
+      online_riders: onlineRiders,
+      surge_multiplier: computeSurgeMultiplier(
+        ordersByStatus[OrderStatus.READY] + pendingDispatchJobs,
+        onlineRiders
+      ),
     };
   }
 
@@ -599,4 +612,9 @@ function toolDeclaration(name: string, description: string) {
       required: ['orderId'],
     },
   };
+}
+
+function computeSurgeMultiplier(demand: number, onlineRiders: number): number {
+  const ratio = Math.max(0, demand - onlineRiders) / Math.max(onlineRiders, 1);
+  return Math.round(Math.min(2.5, Math.max(1.0, 1.0 + ratio * 0.25)) * 100) / 100;
 }

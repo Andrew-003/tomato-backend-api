@@ -1,87 +1,176 @@
-# Tomato Live (Node.js + TypeScript)
+# Tomato Live
 
-Lightweight, production-ready backend for **Tomato Live** food-delivery dispatch and live SSE tracking — designed to stay fast, reliable, and well within the free tiers of **Render + Neon (PostgreSQL) + Upstash (Redis TLS)**.
+A food-delivery dispatch and live-tracking backend built with **Node.js, TypeScript, and Express**.
 
-## Architecture
+When a restaurant marks food ready, a background worker finds the nearest free rider and sends them an offer. No two riders can grab the same order, riders cannot exceed their carry capacity, and customers can watch the order move live with an ETA.
 
-One clean modular monolith (`src/modules/*`) with strict concurrency guarantees:
+## Quick links
 
-- **PostgreSQL (`pg`) — Neon free tier tuned**:
-  - Small pool (`PG_POOL_MAX=5`), `keepAlive`, `statement_timeout=5000ms`, auto-SSL (`sslmode=require` / `neon.tech`), cold-start init retries.
-  - Idempotent schema auto-applied on boot from `migrations/001_init.sql`.
-  - Concurrency invariants enforced at DB level:
-    - `idempotency_records` primary key `(customer_id, idempotency_key)` + payload hash check
-    - `processed_webhooks` unique `event_id` with atomic `INSERT ... ON CONFLICT DO NOTHING`
-    - Partial unique index `uq_rider_offers_one_pending_per_order` (`WHERE status = 'PENDING'`)
-    - Partial unique index `uq_rider_assignments_active_order` (`WHERE status = 'ACTIVE'`)
-    - Strict row-lock order: `orders` → `riders` → `rider_offers` (`SELECT ... FOR UPDATE`)
-    - Durable `dispatch_jobs` table + startup recovery sweep so Render sleep/restarts never lose orders
-- **Redis (`ioredis`) — Upstash free tier tuned**:
-  - Auto-TLS for `rediss://`, `enableOfflineQueue: false` (fail-fast instead of leaking memory during outages).
-  - Command-minimized operations (zero `KEYS` scans):
-    - Rider ping: **1 pipeline** (2 commands: `GEOADD` + `ZADD`)
-    - Nearest riders: **2 commands** (`GEOSEARCH` + batched `ZMSCORE`)
-    - Stale eviction: **1 Lua script** (removes offline riders >60s from both `ZSET` and `GEO`)
-    - Rate limiting: **1 Lua script** (`INCR` + conditional `EXPIRE`)
-  - Graceful fallback: if Redis is down or unset, location lookups fall back to PostgreSQL/memory and `/actuator/health` reports `DEGRADED` without crashing.
-- **Zero-setup local/preview mode**: When `DATABASE_URL` is omitted, runs on an atomic in-memory store with identical API semantics.
+- **Live Swagger UI:** [https://tomato-backend-api.onrender.com/docs/#/](https://tomato-backend-api.onrender.com/docs/#/)
+- **Live OpenAPI JSON:** [https://tomato-backend-api.onrender.com/v3/api-docs](https://tomato-backend-api.onrender.com/v3/api-docs)
+- **Live health check:** [https://tomato-backend-api.onrender.com/actuator/health](https://tomato-backend-api.onrender.com/actuator/health)
+- **Local Swagger UI:** `http://localhost:3000/docs/#/`
 
-## API Contract
+> **Note:** On the live URL, the first request can take ~30–60 seconds if the server was asleep.
 
-- `POST /api/orders` (requires `Idempotency-Key` header; returns `201` or `200` with `X-Idempotency-Replayed: true`)
-- `POST /api/orders/:id/status` (`PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED`, plus cancellation rules)
-- `GET /api/orders/:id` & `GET /api/orders`
-- `GET /api/orders/:id/track` (**SSE `text/event-stream`** with `SNAPSHOT`, `ORDER_*`, `PAYMENT_SUCCEEDED`, `RIDER_ASSIGNED`, `RIDER_LOCATION`, and two-leg pre-pickup ETA)
-- `POST /api/riders/:id/location` (high-frequency GPS pings; silent >60s goes offline)
-- `GET /api/riders/:id/offers` → `{"offers":[{"offer_id","order_id"}]}`
-- `POST /api/riders/:id/offers/:offerId/accept` (atomic single-winner assignment + capacity enforcement)
-- `POST /api/payments/webhook` (verifies `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret,"<t>.<raw-body>")>` on raw bytes before JSON parsing or DB access)
-- `POST /api/eval/actors` (env-gated by `EVAL_ENABLED`, returns `404` when disabled)
-- `POST /api/support/ask` (grounded order lookup + delay classification; uses Gemini tool calling when `GEMINI_API_KEY` is set, deterministic fallback otherwise)
-- `GET /api/admin/delays` & `GET /api/admin/metrics/summary` (`ADMIN` role)
-- `GET /docs` & `GET /v3/api-docs` (OpenAPI 3.0.3)
-- `GET /actuator/health`, `GET /actuator/info`, `GET /actuator/metrics`
+---
 
-## Render + Neon + Upstash Deployment
+## How it works
 
-1. **Neon**: Create a free Postgres database, copy the pooled connection string with `?sslmode=require`.
-2. **Upstash**: Create a free Redis database, copy the `rediss://...` TLS URL.
-3. **Render**: Deploy from this repo using `render.yaml` (Docker runtime, free tier, health check `/actuator/health`).
-4. Set required secrets in Render Dashboard:
+Everything runs inside one Node.js + TypeScript app. PostgreSQL stores the real data and row locks, Redis handles fast nearby-rider lookups and the dispatch queue, and if you don't set a database locally, it automatically falls back to in-memory storage so you can still run and test right away.
 
-| Variable | Required | Default | Purpose |
-|---|---|---|---|
-| `DATABASE_URL` | Prod | *(empty = memory)* | Neon Postgres URL (`?sslmode=require`) |
-| `REDIS_URL` | Recommended | *(empty = fallback)* | Upstash Redis TLS URL (`rediss://...`) |
-| `JWT_SECRET` | Prod | *(ephemeral dev)* | Random 32+ char signing secret |
-| `PAYMENT_WEBHOOK_SECRET` | Prod | *(dev default)* | HMAC secret (set to `whsec_aiopen_r2_test` for eval harness) |
-| `EVAL_ENABLED` | Test/Eval | `true` in dev, `false` in prod | Gates `POST /api/eval/actors` |
-| `PG_POOL_MAX` | Optional | `5` | Safe pool cap for Neon free tier |
-| `PG_STATEMENT_TIMEOUT_MS` | Optional | `5000` | Prevents runaway queries |
-| `RATE_LIMIT_ENABLED` | Optional | `false` | Enables Redis Lua / memory rate limiter |
-| `TRACKING_MAX_EMITTERS` | Optional | `200` | Caps concurrent SSE connections |
-| `GEMINI_API_KEY` | Optional | *(empty)* | Enables Gemini tool calling on `/api/support/ask` |
+![Tomato Live system architecture](docs/images/1-architecture.jpg)
 
-### Free-tier limits & cold-start behavior
-- **Render free** sleeps after 15 min idle (~20–40s wake). Node 22-alpine boots far faster and uses ~60–120 MB RSS (well below the 512 MB cap; `--max-old-space-size=384`).
-- **Neon free** scales to zero (~1s first query). Startup migration retries up to 4 times with backoff.
-- **Upstash free** bills per command. Avoid calling `/actuator/health` excessively beyond Render's health check; rider pings use 1 pipeline (2 cmds), geo search uses 2 cmds, and eviction uses 1 Lua script.
+---
 
-## Local Development & Verification
+## Run locally
+
+You need **Node.js 20+**.
 
 ```bash
-# Quick in-memory run (zero dependencies)
 npm install
 npm run dev
+```
 
-# Full local stack (Postgres 16 + Redis 7 + app)
-docker compose up --build
+Open `http://localhost:3000/docs/#/` in your browser to try every endpoint in Swagger UI.
 
-# Run automated tests & build checks
+To run the automated tests:
+
+```bash
 npm test
-npm run lint
-npm run build
+```
 
-# Run load simulator (100 riders / 300 orders)
-python3 simulator.py --url http://127.0.0.1:3000 --riders 100 --orders 300 --webhook-secret dev-webhook-secret
+If you want to connect your own Postgres and Redis locally, copy `.env.example` to `.env` and fill in `DATABASE_URL` and `REDIS_URL` (no changes to code needed).
+
+---
+
+## Endpoints at a glance
+
+### 1. Auth & test users
+
+| Method | Path | What it does |
+| --- | --- | --- |
+| `POST` | `/api/auth/register` | Create a customer, restaurant, or rider account |
+| `POST` | `/api/auth/login` | Sign in and get a JWT token |
+| `POST` | `/api/eval/actors` | Quickly spin up test riders, restaurants, and customers with tokens |
+
+Use the **Authorize** button in Swagger UI and paste your JWT token to call protected routes.
+
+---
+
+### 2. Order endpoints
+
+Orders move through a strict flow so nothing can skip a step. Creating an order requires an `Idempotency-Key` header so retrying the same request won't create duplicate orders.
+
+![Journey of one order](docs/images/2-order-journey.jpg)
+
+| Method | Path | Who can call it | What it does |
+| --- | --- | --- | --- |
+| `POST` | `/api/orders` | Customer | Place an order (`Idempotency-Key` header required) |
+| `GET` | `/api/orders/:id` | Owner / Admin | Get order details (`id`, `status`, `total`) |
+| `POST` | `/api/orders/:id/status` | Restaurant / Rider / Admin | Move order forward (`ACCEPTED`, `READY`, `PICKED_UP`, `DELIVERED`, or `CANCELLED`) |
+
+---
+
+### 3. Dispatch & rider offers
+
+When an order is marked `READY`, it is pushed to the queue so the HTTP request stays fast. A background worker picks it up every second, looks up nearby online riders in Redis, skips riders who are already full, and creates a 30-second offer.
+
+If a rider accepts an offer, the app locks the order, rider, and offer rows inside a transaction so the same order can never go to two riders.
+
+![Dispatch: one order, one rider](docs/images/3-dispatch.jpg)
+
+| Method | Path | Who can call it | What it does |
+| --- | --- | --- | --- |
+| `POST` | `/api/riders/:id/location` | Rider / Admin | Send rider GPS ping (`lat`, `lng`) |
+| `GET` | `/api/riders/:id/offers` | Rider / Admin | List active pending offers (`{"offers":[{"offer_id","order_id"}]}`) |
+| `POST` | `/api/riders/:id/offers/:offerId/accept` | Rider / Admin | Accept an offer and assign the order |
+
+---
+
+### 4. Payment webhook & live tracking
+
+- **Payment webhook:** Verifies the `X-Signature` header (`t=<unix>,v1=<hmac-sha256>`) against the exact raw request body before doing anything else. Checks that the amount matches the order total (number or decimal string), ignores duplicate event IDs, and marks the order as paid so the restaurant can accept it.
+- **Live tracking (SSE):** Every rider GPS ping updates Redis and pushes a live event (`SNAPSHOT`, `RIDER_ASSIGNED`, `RIDER_LOCATION`, etc.) straight to the customer's stream with an updated Haversine ETA. If a rider stops pinging for more than 60 seconds, they are treated as offline.
+
+![Payment webhook and live tracking](docs/images/4-payment-and-tracking.jpg)
+
+| Method | Path | Who can call it | What it does |
+| --- | --- | --- | --- |
+| `POST` | `/api/payments/webhook` | Payment provider | Signed payment event (`X-Signature` header required) |
+| `GET` | `/api/orders/:id/track` | Customer / Admin | Live SSE stream (use `Authorization: Bearer <jwt>` or `?token=<jwt>`) |
+
+---
+
+### 5. Support & health
+
+| Method | Path | What it does |
+| --- | --- | --- |
+| `POST` | `/api/support/ask` | Answer a customer question using real order status, rider location, and delay reason (uses Gemini if `GEMINI_API_KEY` is set, otherwise a built-in reply) |
+| `GET` | `/api/admin/delays` | List detected order delays (Admin only) |
+| `GET` | `/api/admin/metrics/summary` | Summary counts, online riders, and surge multiplier (Admin only) |
+| `GET` | `/actuator/health` | Check server, database, and Redis status |
+
+---
+
+## Test the endpoints
+
+Both scripts only use Python 3's standard library (nothing extra to install).
+
+### Test the live URL
+
+```bash
+# 1. Check it is awake
+curl https://tomato-backend-api.onrender.com/actuator/health
+
+# 2. Check all required endpoints and edge cases
+python3 verify_deployed.py \
+  --url https://tomato-backend-api.onrender.com \
+  --webhook-secret whsec_aiopen_r2_test
+
+# 3. Run a small concurrency test
+python3 simulator.py \
+  --url https://tomato-backend-api.onrender.com \
+  --riders 10 --orders 20 \
+  --webhook-secret whsec_aiopen_r2_test
+```
+
+### Test locally
+
+Start the server (`npm run dev`) in one terminal, then run:
+
+```bash
+python3 verify_deployed.py \
+  --url http://localhost:3000 \
+  --webhook-secret dev-webhook-secret
+
+python3 simulator.py \
+  --url http://localhost:3000 \
+  --riders 100 --orders 300 \
+  --webhook-secret dev-webhook-secret
+```
+
+---
+
+## Folder structure
+
+```text
+src/
+  server.ts              # Starts the server and background jobs
+  app.ts                 # Express setup, Swagger UI, routes, health checks
+  openapi.ts             # OpenAPI spec for /docs
+  modules/
+    auth/                # Register, login, eval test actors
+    order/               # Create order, state machine, status updates
+    rider/               # Rider GPS pings and nearby search
+    dispatch/            # Queue worker, offer expiry, atomic accept
+    payment/             # HMAC webhook verification and payment updates
+    tracking/            # Live SSE stream and ETA calculation
+    support/             # Support Q&A, delay checks, admin metrics
+  shared/                # Config, Postgres, Redis, JWT, errors, in-memory store
+migrations/              # SQL schema for PostgreSQL
+tests/                   # Automated Node test suite
+docs/images/             # Diagrams shown in this README
+verify_deployed.py       # Quick end-to-end endpoint checker
+simulator.py             # Concurrency load simulator
 ```

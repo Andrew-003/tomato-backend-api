@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type { AppConfig } from '../../shared/config.js';
 import { withTx, type PgPool } from '../../shared/db.js';
 import { ApiError } from '../../shared/errors.js';
+import { haversineKm } from '../../shared/geo.js';
 import type { MetricsRegistry } from '../../shared/metrics.js';
 import type { RedisClientWrapper } from '../../shared/redis.js';
 import type { InMemoryStore } from '../../shared/store.js';
@@ -323,7 +324,9 @@ export class DispatchService {
         id: string;
         restaurant_id: string;
         status: OrderStatus;
-      }>('SELECT id, restaurant_id, status FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
+        delivery_lat: number;
+        delivery_lng: number;
+      }>('SELECT id, restaurant_id, status, delivery_lat, delivery_lng FROM orders WHERE id = $1 FOR UPDATE', [orderId]);
       const order = orderRes.rows[0];
       if (!order) return null;
 
@@ -379,11 +382,26 @@ export class DispatchService {
       const excluded = new Set(attemptedRes.rows.map((r) => r.rider_id));
       const existingCount = attemptedRes.rows.length;
 
+      // Surge-aware initial radius when unassigned READY demand exceeds online supply.
+      const pendingReadyRes = await client.query<{ ready_count: string }>(
+        `SELECT COUNT(*)::text AS ready_count
+           FROM orders o
+          WHERE o.status = 'READY'
+            AND NOT EXISTS (SELECT 1 FROM rider_assignments a WHERE a.order_id = o.id AND a.status = 'ACTIVE')`
+      );
+      const onlineCount = await this.riderLocationService.countOnlineRiders(nowMs);
+      const startRadius = computeSurgeStartRadius(
+        baseRadius,
+        maxRadius,
+        Number(pendingReadyRes.rows[0]?.ready_count ?? 0),
+        onlineCount
+      );
+
       const passes: Array<Set<string>> = [excluded];
       if (excluded.size > 0) passes.push(new Set());
 
       for (const passExcluded of passes) {
-        let radius = baseRadius;
+        let radius = startRadius;
         const evaluated = new Set<string>();
 
         while (true) {
@@ -394,71 +412,137 @@ export class DispatchService {
             nowMs
           );
 
-          for (const candidate of nearby) {
-            if (passExcluded.has(candidate.riderId) || evaluated.has(candidate.riderId)) continue;
-            evaluated.add(candidate.riderId);
+          const unvisited = nearby.filter(
+            (c) => !passExcluded.has(c.riderId) && !evaluated.has(c.riderId)
+          );
+          for (const c of unvisited) evaluated.add(c.riderId);
 
-            // 2. Lock rider row (strict lock order: orders -> riders -> rider_offers).
-            const riderRes = await client.query<{
+          if (unvisited.length > 0) {
+            const candidateIds = unvisited.map((c) => c.riderId);
+            const distById = new Map(unvisited.map((c) => [c.riderId, c.distanceKm]));
+
+            // Single batched capacity + active-dropoff query to skip full riders without per-rider FOR UPDATE loops.
+            const eligRes = await client.query<{
               id: string;
-              available: boolean;
+              active: string;
+              pending: string;
               max_capacity: number;
-            }>('SELECT id, available, max_capacity FROM riders WHERE id = $1 FOR UPDATE', [
-              candidate.riderId,
-            ]);
-            const rider = riderRes.rows[0];
-            if (!rider || !rider.available) continue;
-
-            const capRes = await client.query<{ active: string; pending: string }>(
-              `SELECT
-                 (SELECT COUNT(*) FROM rider_assignments WHERE rider_id = $1 AND status = 'ACTIVE')::text AS active,
-                 (SELECT COUNT(*) FROM rider_offers WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > $2)::text AS pending`,
-              [rider.id, nowIso]
+              active_lat: number | null;
+              active_lng: number | null;
+            }>(
+              `SELECT r.id,
+                      r.max_capacity,
+                      COALESCE(a.cnt, 0)::text AS active,
+                      COALESCE(p.cnt, 0)::text AS pending,
+                      d.delivery_lat AS active_lat,
+                      d.delivery_lng AS active_lng
+                 FROM riders r
+                 LEFT JOIN (
+                   SELECT rider_id, COUNT(*) AS cnt
+                     FROM rider_assignments
+                    WHERE status = 'ACTIVE' AND rider_id = ANY($1::uuid[])
+                    GROUP BY rider_id
+                 ) a ON a.rider_id = r.id
+                 LEFT JOIN (
+                   SELECT rider_id, COUNT(*) AS cnt
+                     FROM rider_offers
+                    WHERE status = 'PENDING' AND expires_at > $2 AND rider_id = ANY($1::uuid[])
+                    GROUP BY rider_id
+                 ) p ON p.rider_id = r.id
+                 LEFT JOIN LATERAL (
+                   SELECT o2.delivery_lat, o2.delivery_lng
+                     FROM rider_assignments ra
+                     JOIN orders o2 ON o2.id = ra.order_id
+                    WHERE ra.rider_id = r.id AND ra.status = 'ACTIVE'
+                    ORDER BY ra.assigned_at DESC
+                    LIMIT 1
+                 ) d ON TRUE
+                WHERE r.id = ANY($1::uuid[])
+                  AND r.available = TRUE`,
+              [candidateIds, nowIso]
             );
-            const active = Number(capRes.rows[0]?.active ?? 0);
-            const pending = Number(capRes.rows[0]?.pending ?? 0);
-            if (active + pending >= rider.max_capacity) continue;
 
-            const nextAttempt = existingCount + 1;
-            const expiresAtMs = nowMs + this.config.dispatch.offerTtlSeconds * 1000;
-            const expiresAtIso = new Date(expiresAtMs).toISOString();
-            const offerId = crypto.randomUUID();
+            const ranked = eligRes.rows
+              .filter((r) => Number(r.active) + Number(r.pending) < r.max_capacity)
+              .map((r) => {
+                const dist = distById.get(r.id) ?? Number.POSITIVE_INFINITY;
+                let batchBoost = 0;
+                if (r.active_lat !== null && r.active_lng !== null) {
+                  const dropoffKm = haversineKm(
+                    r.active_lat,
+                    r.active_lng,
+                    order.delivery_lat,
+                    order.delivery_lng
+                  );
+                  if (dropoffKm <= 3) batchBoost = 0.75;
+                }
+                return { id: r.id, score: dist - batchBoost };
+              })
+              .sort((a, b) => a.score - b.score);
 
-            try {
-              await client.query(
-                `INSERT INTO rider_offers (id, order_id, rider_id, attempt_number, status, expires_at, created_at, updated_at)
-                 VALUES ($1,$2,$3,$4,'PENDING',$5,$6,$6)`,
-                [offerId, orderId, rider.id, nextAttempt, expiresAtIso, nowIso]
+            for (const candidate of ranked) {
+              // 2. Lock rider row (strict lock order: orders -> riders -> rider_offers) and re-verify capacity.
+              const riderRes = await client.query<{
+                id: string;
+                available: boolean;
+                max_capacity: number;
+              }>('SELECT id, available, max_capacity FROM riders WHERE id = $1 FOR UPDATE', [
+                candidate.id,
+              ]);
+              const rider = riderRes.rows[0];
+              if (!rider || !rider.available) continue;
+
+              const capRes = await client.query<{ active: string; pending: string }>(
+                `SELECT
+                   (SELECT COUNT(*) FROM rider_assignments WHERE rider_id = $1 AND status = 'ACTIVE')::text AS active,
+                   (SELECT COUNT(*) FROM rider_offers WHERE rider_id = $1 AND status = 'PENDING' AND expires_at > $2)::text AS pending`,
+                [rider.id, nowIso]
               );
-            } catch (err) {
-              if ((err as { code?: string }).code === '23505') {
-                return null;
+              const active = Number(capRes.rows[0]?.active ?? 0);
+              const pending = Number(capRes.rows[0]?.pending ?? 0);
+              if (active + pending >= rider.max_capacity) continue;
+
+              const nextAttempt = existingCount + 1;
+              const expiresAtMs = nowMs + this.config.dispatch.offerTtlSeconds * 1000;
+              const expiresAtIso = new Date(expiresAtMs).toISOString();
+              const offerId = crypto.randomUUID();
+
+              try {
+                await client.query(
+                  `INSERT INTO rider_offers (id, order_id, rider_id, attempt_number, status, expires_at, created_at, updated_at)
+                   VALUES ($1,$2,$3,$4,'PENDING',$5,$6,$6)`,
+                  [offerId, orderId, rider.id, nextAttempt, expiresAtIso, nowIso]
+                );
+              } catch (err) {
+                if ((err as { code?: string }).code === '23505') {
+                  return null;
+                }
+                throw err;
               }
-              throw err;
+
+              await client.query(
+                `INSERT INTO dispatch_jobs (id, order_id, status, attempt_count, next_run_at, last_error, created_at, updated_at)
+                 VALUES ($1,$2,'OFFERED',$3,$4,NULL,$5,$5)
+                 ON CONFLICT (order_id) DO UPDATE
+                   SET status = 'OFFERED', attempt_count = EXCLUDED.attempt_count,
+                       next_run_at = EXCLUDED.next_run_at, last_error = NULL, updated_at = EXCLUDED.updated_at`,
+                [crypto.randomUUID(), orderId, nextAttempt, expiresAtIso, nowIso]
+              );
+
+              this.metrics.offersDispatched++;
+              return {
+                id: offerId,
+                orderId,
+                riderId: rider.id,
+                attemptNumber: nextAttempt,
+                status: OfferStatus.PENDING,
+                expiresAtMs,
+                expiresAt: expiresAtIso,
+                respondedAt: null,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              };
             }
-
-            await client.query(
-              `INSERT INTO dispatch_jobs (id, order_id, status, attempt_count, next_run_at, last_error, created_at, updated_at)
-               VALUES ($1,$2,'OFFERED',$3,$4,NULL,$5,$5)
-               ON CONFLICT (order_id) DO UPDATE
-                 SET status = 'OFFERED', attempt_count = EXCLUDED.attempt_count,
-                     next_run_at = EXCLUDED.next_run_at, last_error = NULL, updated_at = EXCLUDED.updated_at`,
-              [crypto.randomUUID(), orderId, nextAttempt, expiresAtIso, nowIso]
-            );
-
-            this.metrics.offersDispatched++;
-            return {
-              id: offerId,
-              orderId,
-              riderId: rider.id,
-              attemptNumber: nextAttempt,
-              status: OfferStatus.PENDING,
-              expiresAtMs,
-              expiresAt: expiresAtIso,
-              respondedAt: null,
-              createdAt: nowIso,
-              updatedAt: nowIso,
-            };
           }
 
           if (radius >= maxRadius) break;
@@ -520,12 +604,23 @@ export class DispatchService {
     const baseRadius = Math.max(1, this.config.dispatch.searchRadiusKm);
     const maxRadius = Math.max(baseRadius, this.config.dispatch.maxSearchRadiusKm);
 
+    let pendingReady = 0;
+    for (const o of this.store.orders.values()) {
+      if (o.status === OrderStatus.READY && !this.store.hasActiveAssignmentForOrder(o.id)) {
+        pendingReady++;
+      }
+    }
+    const onlineRiders = await this.riderLocationService.countOnlineRiders(nowMs);
+    const startRadius = computeSurgeStartRadius(baseRadius, maxRadius, pendingReady, onlineRiders);
+
     const freshOffer = await this.searchAndOfferMemory(
       orderId,
+      order.deliveryLat,
+      order.deliveryLng,
       restaurant,
       existingOffers.length,
       excluded,
-      baseRadius,
+      startRadius,
       maxRadius,
       nowMs,
       nowIso
@@ -535,10 +630,12 @@ export class DispatchService {
     if (excluded.size > 0) {
       const retryOffer = await this.searchAndOfferMemory(
         orderId,
+        order.deliveryLat,
+        order.deliveryLng,
         restaurant,
         existingOffers.length,
         new Set(),
-        baseRadius,
+        startRadius,
         maxRadius,
         nowMs,
         nowIso
@@ -702,6 +799,8 @@ export class DispatchService {
 
   private async searchAndOfferMemory(
     orderId: string,
+    deliveryLat: number,
+    deliveryLng: number,
     restaurant: RestaurantEntity,
     existingOfferCount: number,
     excluded: Set<string>,
@@ -721,6 +820,8 @@ export class DispatchService {
         nowMs
       );
 
+      // Score eligible riders with a small route-batching boost when carrying a nearby dropoff.
+      const eligible: Array<{ riderId: string; score: number }> = [];
       for (const candidate of nearby) {
         if (excluded.has(candidate.riderId) || evaluated.has(candidate.riderId)) continue;
         evaluated.add(candidate.riderId);
@@ -733,12 +834,38 @@ export class DispatchService {
         const pending = this.store.countActivePendingOffersForRider(rider.id, nowMs);
         if (active + pending >= rider.maxCapacity) continue;
 
+        let batchBoost = 0;
+        if (active > 0) {
+          for (const a of this.store.riderAssignments.values()) {
+            if (a.riderId === rider.id && a.status === AssignmentStatus.ACTIVE) {
+              const activeOrder = this.store.orders.get(a.orderId);
+              if (activeOrder) {
+                const dropoffKm = haversineKm(
+                  activeOrder.deliveryLat,
+                  activeOrder.deliveryLng,
+                  deliveryLat,
+                  deliveryLng
+                );
+                if (dropoffKm <= 3) {
+                  batchBoost = 0.75;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        eligible.push({ riderId: rider.id, score: candidate.distanceKm - batchBoost });
+      }
+
+      if (eligible.length > 0) {
+        eligible.sort((a, b) => a.score - b.score);
+        const chosen = eligible[0]!;
         const nextAttempt = existingOfferCount + 1;
         const expiresAtMs = nowMs + this.config.dispatch.offerTtlSeconds * 1000;
         const offer: RiderOfferEntity = {
           id: crypto.randomUUID(),
           orderId,
-          riderId: rider.id,
+          riderId: chosen.riderId,
           attemptNumber: nextAttempt,
           status: OfferStatus.PENDING,
           expiresAtMs,
@@ -834,4 +961,17 @@ export class DispatchService {
     }
     return job;
   }
+}
+
+function computeSurgeStartRadius(
+  baseRadius: number,
+  maxRadius: number,
+  pendingReady: number,
+  onlineRiders: number
+): number {
+  const ratio = pendingReady / Math.max(onlineRiders, 1);
+  if (ratio >= 1.5) {
+    return Math.min(maxRadius, baseRadius * 2);
+  }
+  return baseRadius;
 }
