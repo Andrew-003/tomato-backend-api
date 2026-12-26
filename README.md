@@ -13,6 +13,18 @@ When a restaurant marks food ready, a background worker finds the nearest free r
 
 > **Note:** On the live URL, the first request can take ~30–60 seconds if the server was asleep.
 
+## How to use Swagger UI (short version)
+
+1. Open [Swagger UI](https://tomato-backend-api.onrender.com/docs/#/) (or `http://localhost:3000/docs/#/` locally).
+2. Get a JWT token:
+   - **Customer / Restaurant / Rider:** Call `POST /api/auth/register` with `"role": "CUSTOMER"`, `"RESTAURANT"`, or `"RIDER"` (or call `POST /api/eval/actors` to get all three at once).
+   - **Admin:** Cannot self-register. Call `POST /api/auth/login` with:
+     - `email`: `admin003@gmail.com`
+     - `password`: `password003`
+3. Click the **Authorize** button at the top, paste only the `token` (without typing `Bearer`), and click **Authorize**.
+4. Run any endpoint with **Try it out → Execute** (use `GET /api/auth/me` to confirm your role and `actorId`).
+   - Quick flow: **Customer** `POST /api/orders` (with `Idempotency-Key`) → **Payment** `POST /api/payments/webhook` → **Restaurant** `ACCEPTED` then `READY` → **Rider** ping `/location`, check `/offers`, `/accept`, then `PICKED_UP` and `DELIVERED`.
+
 ---
 
 ## How it works
