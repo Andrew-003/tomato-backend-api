@@ -164,6 +164,32 @@ python3 simulator.py \
 
 ---
 
+## Feature status
+
+| Requirement | Status | Notes |
+| --- | --- | --- |
+| **M1** Auth, roles, validation & error format | Done | JWT for `CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN`; consistent JSON error shape |
+| **M2** Order state machine & idempotency | Done | Strict transitions, cancel rules, `Idempotency-Key` replay & mismatch `409` |
+| **M3** Rider locations & 60s offline detection | Done | Redis GEO + `seen` sorted set (single pipeline), Lua stale eviction |
+| **M4** Async dispatch, 30s expiry & concurrency safety | Done | Queue worker, `FOR UPDATE` lock order, capacity check, partial unique indexes |
+| **M5** Live tracking & updating ETA | Done | SSE stream (`Bearer` or `?token=`) with two-leg/direct Haversine ETA |
+| **M6** Signed payment webhook & payment gate | Done | Raw-body HMAC-SHA256, amount check, `event_id` dedupe, blocks `ACCEPTED` if unpaid |
+| **M7** Grounded support Q&A & delay classification | Done | Tool-calling answers (Gemini optional, deterministic fallback) + admin delay list |
+| **G1** Integration & race tests | Done | `npm test` covers security, RBAC, expiry, capacity, SSE, and simulator |
+| **G2** Load simulator | Done | `simulator.py` tested at 100 riders / 300 orders with 0 double assignments |
+| **Bonus** Route batching (capacity 2) | Done | 0.75 km dropoff proximity boost when rider has free capacity |
+| **Bonus** Surge-aware dispatch | Done | Widens initial search radius under high demand; exposes `surge_multiplier` |
+| **Bonus** Rate limiting | Implemented | Redis Lua / memory fallback; toggle via `RATE_LIMIT_ENABLED=true` |
+
+---
+
+## AI usage log
+
+- **Author (~55%):** Designed the overall system flow and core mechanics — Redis GEO rider tracking, payment-gated order lifecycle, concurrency/lock-order design, API contract, local code changes, debugging, and hands-on testing.
+- **AI tools (~45%):** Used AI assistance to weigh architectural trade-offs (for example, switching from a heavier Kafka-style setup to a lightweight Redis queue + Postgres backup to fit free-tier constraints), help refactor/scaffold modules, and assist with deployment setup (with Codex) and documentation.
+
+---
+
 ## Folder structure
 
 ```text
@@ -183,6 +209,7 @@ src/
 migrations/              # SQL schema for PostgreSQL
 tests/                   # Automated Node test suite
 docs/images/             # Diagrams shown in this README
+ARCHITECTURE.md          # Data model, concurrency rules, and trade-offs
 verify_deployed.py       # Quick end-to-end endpoint checker
 simulator.py             # Concurrency load simulator
 ```
