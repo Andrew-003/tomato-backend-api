@@ -185,8 +185,10 @@ python3 simulator.py \
 
 ## AI usage log
 
-- **Author (~55%):** Designed the overall system flow and core mechanics — Redis GEO rider tracking, payment-gated order lifecycle, concurrency/lock-order design, API contract, local code changes, debugging, and hands-on testing.
-- **AI tools (~45%):** Used AI assistance to weigh architectural trade-offs (for example, switching from a heavier Kafka-style setup to a lightweight Redis queue + Postgres backup to fit free-tier constraints), help refactor/scaffold modules, and assist with deployment setup (with Codex) and documentation.
+- **Human-led:** Owned the overall architecture, requirements, API contract, technology choices, and core patterns from my previous projects: Redis geospatial rider lookup and matching (similar to my *Ride Booking Microservices* project), idempotency keys, cent-precision money checks, and webhook event deduplication (from *CorkPOS*), plus the state machine lifecycle, raw-body HMAC-SHA256 webhook verification, consistent error format, and graceful fallback design (from my *Stripe Payment Integration* project).
+- **AI-assisted:** Used AI tools for help on unfamiliar or trickier parts: the in-process SSE tracking gateway and Haversine ETA streaming, Redis Lua scripts (stale rider eviction and rate limiting), batched SQL capacity pre-filtering and partial-index lock hardening, grounded tool-calling support fallback, OpenAPI/Swagger wiring, comparing free-tier trade-offs (switching from a heavier broker setup to a lightweight Redis queue + Postgres `dispatch_jobs` backup), and deployment/docs support (alongside Codex).
+- **Human-verified:** Reviewed the final code to understand every module and edge case, ran local and live tests (`npm test`, `verify_deployed.py`, `simulator.py`, and Swagger UI checks across all roles), debugged issues, and verified Neon Postgres, Upstash Redis, and Render behavior before publishing.
+
 
 ---
 
